@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Azure Policy, Audit and Governance Lab (AZ-104)</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:14px Arial,sans-serif;background:#f3f2f1;color:#201f1e}
+header{background:#0067b8;color:#fff;padding:10px 16px;display:flex;gap:12px;align-items:center;flex-wrap:wrap}header b{flex:1;font-size:16px}
+.wrap{display:grid;grid-template-columns:190px 1fr 290px;min-height:92vh}
+nav{background:#fff;border-right:1px solid #ddd}nav button{display:block;width:100%;text-align:left;border:0;background:none;padding:10px 14px;border-radius:0;color:#201f1e}
+nav button.on{background:#deecf9;border-left:4px solid #0067b8}
+main{padding:18px;overflow:auto}aside{background:#fff;border-left:1px solid #ddd;padding:14px}
+.p{background:#fff;border:1px solid #ddd;padding:14px;margin-bottom:14px;overflow-x:auto}
+table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #eee;padding:7px;text-align:left;vertical-align:top}
+button{background:#0067b8;color:#fff;border:1px solid #0067b8;border-radius:2px;padding:6px 12px;cursor:pointer;font:inherit}
+button.s{background:#fff;color:#0067b8;padding:3px 8px}
+input,select,textarea{font:inherit;padding:6px;border:1px solid #8a8886;border-radius:2px;max-width:100%}
+label{display:inline-block;margin:0 10px 8px 0}label span{display:block;font-size:12px;color:#605e5c}
+textarea{width:100%;height:110px;font-family:Consolas,monospace}
+.bad{color:#a4262c}.ok{color:#107c10}#msg{position:sticky;top:0;padding:10px;margin-bottom:10px;background:#fff4ce;display:none}
+details{border-bottom:1px solid #eee;padding:8px 0}summary{cursor:pointer}
+#login{max-width:340px;margin:8vh auto;background:#fff;padding:24px;border:1px solid #ddd}#login input{width:100%;margin-bottom:10px}
+@media(max-width:900px){.wrap{display:block}nav{display:flex;overflow-x:auto}nav button{white-space:nowrap;width:auto}}
+</style></head><body><div id="app"></div>
+<script>
+const $=id=>document.getElementById(id),V=id=>$(id).value.trim(),esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const DAY=864e5,LOCS=['uaenorth','eastus','westeurope','southindia'],TYPES=['virtualMachine','storageAccount','virtualNetwork','publicIP'];
+const P=(id,name,effect,cond,extra,param)=>({id,name,rule:{if:cond,then:{effect,...extra}},param});
+const BUILTIN=[
+P('loc','Allowed locations','deny',{field:'location',notIn:'[param]'},{},'uaenorth'),
+P('sku','Allowed VM sizes','deny',{allOf:[{field:'type',equals:'virtualMachine'},{field:'sku',notIn:'[param]'}]},{},'Standard_B2s'),
+P('pip','Not allowed resource types','deny',{field:'type',in:'[param]'},{},'publicIP'),
+P('reqtag','Require a tag on resources','deny',{field:"tags['[param]']",exists:false},{},'CostCenter'),
+P('audtag','Audit resources missing a tag','audit',{field:"tags['[param]']",exists:false},{},'Owner'),
+P('addtag','Add a tag if missing (Modify)','modify',{field:"tags['[param]']",exists:false},{tag:'[param]',value:'IT'},'Department'),
+P('https','Audit storage without HTTPS only','audit',{allOf:[{field:'type',equals:'storageAccount'},{field:'httpsOnly',notEquals:true}]}),
+P('dine','Deploy diagnostics if missing (DeployIfNotExists)','deployIfNotExists',{field:'diagnostics',notEquals:true},{setting:'diagnostics'}),
+P('aine','Audit VMs without backup (AuditIfNotExists)','auditIfNotExists',{allOf:[{field:'type',equals:'virtualMachine'},{field:'backup',notEquals:true}]})];
+const fresh=()=>({role:'Owner',custom:[],inits:[],asg:[],ex:[],locks:[],roles:[],log:[],budgets:[],
+scopes:[['/mg-root','Management group'],['/mg-root/sub-prod','Subscription'],['/mg-root/sub-dev','Subscription'],['/mg-root/sub-prod/rg-web','Resource group'],['/mg-root/sub-dev/rg-test','Resource group']].map(a=>({id:a[0],kind:a[1],tags:{}})),
+res:[{id:'/mg-root/sub-prod/rg-web/stlegacy',name:'stlegacy',type:'storageAccount',location:'eastus',sku:'Standard_LRS',tags:{}},{id:'/mg-root/sub-prod/rg-web/vm-old',name:'vm-old',type:'virtualMachine',location:'westeurope',sku:'Standard_D4s_v5',tags:{Owner:'ali'}}],done:{}});
+let S,KEY,tab='Overview';
+const hash=s=>[...s].reduce((h,c)=>(h*31+c.charCodeAt(0))|0,7);
+const store={get(k){try{return JSON.parse(localStorage.getItem(k))}catch(e){return null}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
+function login(){$('app').innerHTML=`<div id="login"><h2>Azure governance lab</h2><p>New names create a new practice tenant, kept in this browser for 30 days. Do not use a real password.</p><input id="t" placeholder="Tenant, e.g. contoso"><input id="u" placeholder="User ID"><input id="pw" type="password" placeholder="Practice password"><button onclick="signin()">Sign in</button><p id="le" class="bad"></p></div>`}
+function signin(){const t=V('t').toLowerCase(),u=V('u').toLowerCase(),p=V('pw');if(!t||!u||!p){$('le').textContent='Fill in all three fields.';return}
+KEY='azlab:'+t+':'+u;let d=store.get(KEY);if(d&&Date.now()-d.at>30*DAY)d=null;if(d&&d.pw!==hash(p)){$('le').textContent='Wrong password for this tenant and user.';return}
+S=d?d.S:fresh();S.pw=hash(p);S.who=u+'@'+t+'.onmicrosoft.com';render()}
+const save=()=>store.set(KEY,{at:Date.now(),pw:S.pw,S});
+const log=(op,target,status='Succeeded')=>S.log.unshift({time:new Date().toLocaleString(),who:S.who,role:S.role,op,target,status});
+function say(t,bad){const m=$('msg');m.style.display='block';m.className=bad?'bad':'ok';m.textContent=t}
+const inside=(s,id)=>id===s||id.startsWith(s+'/');
+const defs=()=>BUILTIN.concat(S.custom);
+function can(kind,target){const ok={Owner:['res','pol','lock','rbac'],Contributor:['res'],Reader:[],'Resource Policy Contributor':['pol'],'User Access Administrator':['rbac']}[S.role].includes(kind);if(!ok){log('Authorization check ('+kind+')',target,'Failed');save();render();say(`AuthorizationFailed: the ${S.role} role cannot do this.`,1)}return ok}
+function locked(id,del){const l=S.locks.find(l=>inside(l.scope,id)&&(del||l.level==='ReadOnly'));if(l){log(del?'Delete':'Write',id,'Failed');save();render();say(`ScopeLocked: ${l.level} lock on ${l.scope}.`,1)}return !!l}
+function get(r,f){const m=f.match(/^tags\['(.+)'\]$/);return m?r.tags[m[1]]:r[f]}
+function test(c,r){if(c.allOf)return c.allOf.every(x=>test(x,r));if(c.anyOf)return c.anyOf.some(x=>test(x,r));if(c.not)return !test(c.not,r);const v=get(r,c.field),list=x=>[].concat(x).join(',').split(',').map(s=>s.trim().toLowerCase()),s=String(v).toLowerCase();
+if('exists'in c)return (v!==undefined)===(String(c.exists)==='true');if('equals'in c)return s===String(c.equals).toLowerCase();if('notEquals'in c)return s!==String(c.notEquals).toLowerCase();if('in'in c)return list(c.in).includes(s);if('notIn'in c)return !list(c.notIn).includes(s);return false}
+function rules(r){const out=[];S.asg.forEach(a=>{if(!inside(a.scope,r.id)||(a.exclude&&inside(a.exclude,r.id)))return;const init=S.inits.find(i=>i.id===a.def);(init?init.items:[a.def]).forEach(id=>{const d=defs().find(x=>x.id===id);if(!d)return;const rule=JSON.parse(JSON.stringify(d.rule).split('[param]').join((init?d.param:a.param)||d.param||''));if(rule.then.effect!=='disabled')out.push({a,d,rule,ex:S.ex.find(e=>e.asg===a.id&&inside(e.scope,r.id))})})});return out}
+function evaluate(r,write){const hits=rules(r).filter(x=>!x.ex&&x.a.enforce);
+hits.forEach(x=>{const t=x.rule.then;if(['modify','append'].includes(t.effect)&&test(x.rule.if,r))r.tags[t.tag]=t.value});
+const deny=hits.find(x=>x.rule.then.effect==='deny'&&test(x.rule.if,r));
+if(deny){log(write,r.id,'Failed (policy deny)');save();render();say(`RequestDisallowedByPolicy: "${deny.d.name}" from assignment "${deny.a.name}".`,1);return false}
+hits.forEach(x=>{const t=x.rule.then;if(t.effect==='deployIfNotExists'&&x.a.identity&&test(x.rule.if,r)){r[t.setting]=true;log('Policy deployIfNotExists',r.id)}});return true}
+const compliance=()=>S.res.flatMap(r=>rules(r).map(x=>({r,...x,state:x.ex?'Exempt':test(x.rule.if,r)?'Non-compliant':'Compliant'})));
+const tagsOf=s=>Object.fromEntries(s.split(',').filter(x=>x.includes('=')).map(x=>x.split('=').map(y=>y.trim())));
+const opt=(a,sel)=>a.map(x=>{const[v,t]=Array.isArray(x)?x:[x,x];return`<option value="${esc(v)}"${v===sel?' selected':''}>${esc(t)}</option>`}).join('');
+const sel=(id,l,a)=>`<label><span>${l}</span><select id="${id}">${opt(a)}</select></label>`;
+const inp=(id,l,v='')=>`<label><span>${l}</span><input id="${id}" value="${esc(v)}"></label>`;
+const box=(h,b)=>`<div class="p"><h3>${h}</h3>${b}</div>`;
+const table=(h,rows)=>rows.length?`<table><tr>${h.map(x=>`<th>${x}</th>`).join('')}</tr>${rows.map(r=>`<tr>${r.map(c=>`<td>${c}</td>`).join('')}</tr>`).join('')}</table>`:'<p>Nothing here yet. Use the form above to add one.</p>';
+const scopeIds=()=>S.scopes.map(s=>s.id),allScopes=()=>scopeIds().concat(S.res.map(r=>r.id));
+const rm=(list,i)=>`<button class="s" onclick="remove('${list}',${i})">Delete</button>`;
+function remove(list,i){if(!can(list==='locks'?'lock':list==='roles'?'rbac':list==='budgets'?'res':'pol',list))return;const x=S[list].splice(i,1)[0];if(list==='asg')S.ex=S.ex.filter(e=>e.asg!==x.id);log('Delete '+list,x.name||x.scope);done()}
+function done(msg){save();render();if(msg)say(msg)}
+const views={
+Overview(){const c=compliance(),n=c.filter(x=>x.state==='Non-compliant').length;return box('Overview',`<p>${S.res.length} resources, ${S.asg.length} assignments, ${n} non-compliant results.</p><p>Flow: create a <b>definition</b> (the rule), group several into an <b>initiative</b>, <b>assign</b> it at a scope, then check <b>compliance</b>. RBAC controls who can act. Policy controls what resources may look like. Locks stop changes and deletion.</p><p>This is a simulator. Evaluation is instant here, while real Azure can take several minutes, and the rules are simplified.</p>`)},
+Hierarchy(){return box('Add resource group',sel('hs','Subscription',scopeIds().filter(s=>s.split('/').length===3))+inp('hn','Name','rg-app')+inp('ht','Tags (k=v, k=v)')+'<button onclick="addRG()">Create</button>')+box('Scopes',table(['Scope','Kind','Tags'],S.scopes.map(s=>[esc(s.id),s.kind,esc(JSON.stringify(s.tags))])))},
+Resources(){return box('Create resource',sel('rg','Resource group',scopeIds().filter(s=>s.split('/').length===4))+inp('rn','Name','vm1')+sel('rt','Type',TYPES)+sel('rl','Location',LOCS)+sel('rs','Size / SKU',['Standard_B2s','Standard_D4s_v5','Standard_LRS'])+inp('rtag','Tags (k=v, k=v)')+'<button onclick="addRes()">Create</button>')+box('Resources',table(['Name / group','Type','Location','Tags and settings',''],S.res.map((r,i)=>[`${esc(r.name)}<br><small>${esc(r.id)}</small>`,r.type,r.location,esc(JSON.stringify(r.tags))+`<br>diagnostics: ${!!r.diagnostics}, backup: ${!!r.backup}, HTTPS only: ${!!r.httpsOnly}`,`<button class="s" onclick="editRes(${i})">Apply tags from form</button> <button class="s" onclick="fix(${i})">Harden</button> <button class="s" onclick="delRes(${i})">Delete</button>`])))},
+Definitions(){return box('Custom definition',inp('dn','Name','Deny westeurope')+`<textarea id="dj">{"if":{"field":"location","equals":"westeurope"},"then":{"effect":"deny"}}</textarea><p>Operators: equals, notEquals, in, notIn, exists, allOf, anyOf, not.</p><button onclick="addDef()">Save definition</button>`)+box('Definitions',table(['Name','Effect','Rule'],defs().map(d=>[esc(d.name),esc(d.rule.then.effect),`<details><summary>JSON</summary><code>${esc(JSON.stringify(d.rule))}</code></details>`])))},
+Initiatives(){return box('Create initiative',inp('in','Name','Tag baseline')+`<label><span>Definitions (Ctrl/Cmd to pick several)</span><select id="ii" multiple size="8">${opt(defs().map(d=>[d.id,d.name]))}</select></label><button onclick="addInit()">Create</button>`)+box('Initiatives',table(['Name','Policies',''],S.inits.map((x,i)=>[esc(x.name),x.items.length,rm('inits',i)])))},
+Assignments(){return box('Assign policy or initiative',sel('ad','Definition',defs().concat(S.inits).map(d=>[d.id,d.name]))+sel('as','Scope',scopeIds())+sel('ax','Exclusion',[['','None']].concat(allScopes().map(s=>[s,s])))+inp('ap','Parameter (blank = default)')+sel('ae','Enforcement',['Enabled','Disabled'])+sel('am','Managed identity',['No','Yes'])+'<button onclick="assign()">Assign</button>')+box('Assignments',table(['Name','Scope','Settings',''],S.asg.map((a,i)=>[esc(a.name),esc(a.scope),`parameter: ${esc(a.param||'default')}, enforced: ${a.enforce}, identity: ${a.identity}`,rm('asg',i)])))+box('Exemption',sel('ea','Assignment',S.asg.map(a=>[a.id,a.name]))+sel('es','Scope',allScopes())+sel('ec','Category',['Waiver','Mitigated'])+'<button onclick="exempt()">Create exemption</button>'+table(['Scope','Category',''],S.ex.map((e,i)=>[esc(e.scope),e.category,rm('ex',i)])))},
+Compliance(){const c=compliance();return box('Compliance',`<p>${c.length?Math.round(100*c.filter(x=>x.state!=='Non-compliant').length/c.length):100}% of results compliant or exempt.</p><button onclick="remediate()">Run remediation task</button> `+table(['Resource','Policy','Effect','State'],c.map(x=>[esc(x.r.name),esc(x.d.name),x.rule.then.effect,`<span class="${x.state==='Non-compliant'?'bad':'ok'}">${x.state}</span>`])))},
+Locks(){return box('Add lock',sel('ls','Scope',allScopes().slice(1))+sel('ll','Level',['CanNotDelete','ReadOnly'])+'<button onclick="addLock()">Add lock</button>')+box('Locks',table(['Scope','Level',''],S.locks.map((l,i)=>[esc(l.scope),l.level,rm('locks',i)])))},
+'Access (RBAC)'(){return box('Role assignment',inp('bu','User or group','sara')+sel('br','Role',['Reader','Contributor','Owner','Resource Policy Contributor','User Access Administrator'])+sel('bs','Scope',scopeIds())+'<button onclick="addRole()">Add</button><p>To test permissions, change "Act as role" in the top bar. It applies your chosen role to every scope.</p>')+box('Assignments',table(['Principal','Role','Scope',''],S.roles.map((r,i)=>[esc(r.name),r.role,esc(r.scope),rm('roles',i)])))},
+'Activity log'(){return box('Activity log (audit)','<input placeholder="Filter" oninput="document.querySelectorAll(\'main tr+tr\').forEach(r=>r.hidden=!r.textContent.toLowerCase().includes(this.value.toLowerCase()))"> <button onclick="exportLog()">Download CSV</button>'+table(['Time','Caller','Role','Operation','Target','Status'],S.log.map(l=>[l.time,esc(l.who),l.role,esc(l.op),esc(l.target),l.status])))},
+Budgets(){return box('Create budget',sel('cs','Scope',scopeIds())+inp('ca','Monthly amount','500')+inp('cu','Current spend','420')+'<button onclick="addBudget()">Create</button><p>Budgets alert you. They do not stop resources or spending by themselves.</p>')+box('Budgets',table(['Scope','Used','Alert',''],S.budgets.map((b,i)=>[esc(b.scope),Math.round(100*b.spend/b.amount)+'%',b.spend>=b.amount*.8?'<span class="bad">80% threshold reached</span>':'OK',rm('budgets',i)])))},
+'Save and reset'(){return box('Backup',`<button onclick="download('governance-lab.json',JSON.stringify(S))">Download my lab</button> <label><span>Restore from file</span><input type="file" accept=".json" onchange="restore(this.files[0])"></label> <button onclick="S=Object.assign(fresh(),{pw:S.pw,who:S.who});done('Lab reset.')">Reset lab</button>`)}};
+function addRG(){if(!can('res','resource group'))return;const id=V('hs')+'/'+V('hn');if(!V('hn')||scopeIds().includes(id))return say('Enter a new, unused name.',1);if(locked(id))return;S.scopes.push({id,kind:'Resource group',tags:tagsOf(V('ht'))});log('Create resource group',id);done('Resource group created.')}
+function addRes(){const name=V('rn'),id=V('rg')+'/'+name;if(!can('res',id))return;if(!name||S.res.some(r=>r.id===id))return say('Enter a new, unused name.',1);if(locked(id))return;const r={id,name,type:V('rt'),location:V('rl'),sku:V('rs'),tags:tagsOf(V('rtag'))};if(!evaluate(r,'Create resource'))return;S.res.push(r);log('Create resource',id);done('Resource created.')}
+function editRes(i){const r=JSON.parse(JSON.stringify(S.res[i]));if(!can('res',r.id)||locked(r.id))return;Object.assign(r.tags,tagsOf(V('rtag')));if(!evaluate(r,'Update tags'))return;S.res[i]=r;log('Update tags',r.id);done('Tags updated.')}
+function fix(i){const r=S.res[i];if(!can('res',r.id)||locked(r.id))return;const n={...r,tags:{...r.tags},httpsOnly:true,backup:true};if(!evaluate(n,'Update settings'))return;S.res[i]=n;log('Update settings',r.id);done('HTTPS only and backup turned on.')}
+function delRes(i){const r=S.res[i];if(!can('res',r.id)||locked(r.id,1))return;S.res.splice(i,1);log('Delete resource',r.id);done('Resource deleted.')}
+function addDef(){if(!can('pol','definition'))return;try{const rule=JSON.parse($('dj').value);if(!rule.if||!rule.then.effect||!V('dn'))throw 0;rule.then.effect=rule.then.effect.replace(/^(.)/,c=>c.toLowerCase());S.custom.push({id:'c'+Date.now(),name:V('dn'),rule});log('Create definition',V('dn'));done('Definition saved. Assign it to make it apply.')}catch(e){say('Enter a name and valid JSON with "if" and "then.effect".',1)}}
+function addInit(){if(!can('pol','initiative'))return;const items=[...$('ii').selectedOptions].map(o=>o.value);if(!items.length||!V('in'))return say('Enter a name and select definitions.',1);S.inits.push({id:'i'+Date.now(),name:V('in'),items});log('Create initiative',V('in'));done('Initiative created.')}
+function assign(){if(!can('pol',V('as')))return;const name=$('ad').selectedOptions[0].text;S.asg.push({id:'a'+Date.now(),name,def:V('ad'),scope:V('as'),exclude:V('ax'),param:V('ap'),enforce:V('ae')==='Enabled',identity:V('am')==='Yes'});log('Create policy assignment',name);done('Assigned. Check Compliance for existing resources.')}
+function exempt(){if(!V('ea'))return say('Create an assignment first.',1);if(!can('pol',V('es')))return;S.ex.push({asg:V('ea'),scope:V('es'),category:V('ec')});log('Create exemption',V('es'));done('Exemption created.')}
+function remediate(){if(!can('pol','remediation'))return;let n=0,skip=0;compliance().filter(x=>x.state==='Non-compliant').forEach(x=>{const t=x.rule.then;if(!['modify','deployIfNotExists'].includes(t.effect))return;if(!x.a.identity||locked(x.r.id)){skip++;return}if(t.effect==='modify')x.r.tags[t.tag]=t.value;else x.r[t.setting]=true;n++;log('Remediation',x.r.id)});done(`Remediated ${n}, skipped ${skip}. Only Modify and DeployIfNotExists can be remediated, and they need a managed identity.`)}
+function addLock(){if(!can('lock',V('ls')))return;S.locks.push({scope:V('ls'),level:V('ll')});log('Add lock',V('ls'));done('Lock added.')}
+function addRole(){if(!can('rbac',V('bs'))||!V('bu'))return;S.roles.push({name:V('bu'),role:V('br'),scope:V('bs')});log('Add role assignment',V('bu')+' at '+V('bs'));done('Role assigned.')}
+function addBudget(){if(!can('res',V('cs')))return;if(!(+V('ca')>0))return say('Amount must be above 0.',1);S.budgets.push({scope:V('cs'),amount:+V('ca'),spend:+V('cu')||0});log('Create budget',V('cs'));done('Budget created.')}
+function download(n,t){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([t]));a.download=n;a.click()}
+function exportLog(){download('activity-log.csv',[['time','who','role','op','target','status'],...S.log.map(l=>[l.time,l.who,l.role,l.op,l.target,l.status])].map(r=>r.map(c=>`"${String(c).replace(/"/g,'""').replace(/^[=+@-]/,"'$&")}"`).join(',')).join('\n'))}
+function restore(f){f.text().then(t=>{const d=JSON.parse(t);if(!Array.isArray(d.res))throw 0;S=Object.assign(fresh(),d,{pw:S.pw,who:S.who});done('Lab restored.')}).catch(()=>say('That is not a lab backup file.',1))}
+const failed=w=>S.log.some(l=>l.status.includes(w));
+const LABS=[
+['Block a region','Assignments: assign "Allowed locations" at sub-prod. Resources: create a resource in eastus under rg-web.',()=>failed('policy deny')],
+['Find old violations','Open Compliance. Deny does not delete stlegacy or vm-old; they show as non-compliant.',()=>compliance().some(x=>x.rule.then.effect==='deny'&&x.state==='Non-compliant')],
+['Remediate tags','Assign "Add a tag if missing (Modify)" at sub-prod with Managed identity = Yes, then run remediation.',()=>S.log.some(l=>l.op==='Remediation')],
+['Build an initiative','Group two tag policies into an initiative and assign it at mg-root.',()=>S.asg.some(a=>a.def[0]==='i')],
+['Exempt a resource','Create a Waiver exemption for one assignment.',()=>S.ex.length>0],
+['Protect a resource group','Add a CanNotDelete lock to rg-web, then try to delete vm-old.',()=>S.log.some(l=>l.op==='Delete'&&l.status==='Failed')],
+['Least privilege','Switch "Act as role" to Contributor and try to assign a policy.',()=>S.log.some(l=>l.op.startsWith('Authorization')&&l.role==='Contributor')],
+['Audit the trail','Open Activity log and filter for Failed. Download the CSV.',()=>tab==='Activity log']];
+function render(){LABS.forEach((l,i)=>{if(l[2]())S.done[i]=1});save();
+$('app').innerHTML=`<header><b>Microsoft Azure (practice lab)</b><span>${esc(S.who)}</span><label style="margin:0">Act as role <select onchange="S.role=this.value;done()">${opt(['Owner','Contributor','Reader','Resource Policy Contributor','User Access Administrator'],S.role)}</select></label><button class="s" onclick="login()">Sign out</button></header><div class="wrap"><nav>${Object.keys(views).map(k=>`<button class="${k===tab?'on':''}" onclick="tab='${k}';render()">${k}</button>`).join('')}</nav><main><div id="msg" role="status"></div>${views[tab]()}</main><aside><h3>Guided exercises (${Object.keys(S.done).length}/${LABS.length})</h3>${LABS.map((l,i)=>`<details ${S.done[i]?'':'open'}><summary class="${S.done[i]?'ok':''}">${S.done[i]?'✓ ':''}${l[0]}</summary><p>${l[1]}</p></details>`).join('')}</aside></div>`}
+login();
+</script></body></html>
